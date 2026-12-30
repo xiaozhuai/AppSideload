@@ -458,9 +458,9 @@ def main():
     )
     parser.add_argument("--id", dest="bundle_id", metavar="BUNDLE_ID",
                         help="Bundle ID. If omitted, choose a local ID or enter a new one.")
-    parser.add_argument("-t", "--team", default=os.getenv("DEVELOPMENT_TEAM"),
+    parser.add_argument("--team", default=os.getenv("DEVELOPMENT_TEAM"),
                         help="Team ID. Defaults to DEVELOPMENT_TEAM or a selection from the keychain.")
-    parser.add_argument("-o", "--provision-output", type=Path, metavar="PATH",
+    parser.add_argument("--provision-output", type=Path, metavar="PATH",
                         help="Save a copy of the provisioning profile. By default, the temporary "
                              "profile is deleted when the script exits.")
     parser.add_argument("--ipa", type=Path, metavar="PATH",

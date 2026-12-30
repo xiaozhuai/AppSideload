@@ -256,7 +256,7 @@ def build_profile(root, bundle_id, team, device, offline):
         raise ValueError("The build is missing embedded.mobileprovision. Check Xcode's device signing settings.")
     profile = read_profile(embedded)
     entitlements = profile["Entitlements"]
-    if team not in profile["TeamIdentifier"] or profile_bundle_id(profile) != bundle_id:
+    if team not in profile["TeamIdentifier"] or not allowed(bundle_id, profile_bundle_id(profile)):
         raise ValueError(f"Profile '{profile['Name']}' does not match the requested team or bundle ID.")
     if not entitlements.get("get-task-allow") or "iOS" not in profile["Platform"]:
         raise ValueError("Xcode did not generate an iOS development provisioning profile.")

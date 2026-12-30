@@ -1,0 +1,568 @@
+#!/usr/bin/python3
+
+import argparse
+from datetime import datetime, timezone
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+
+TEAM_ID = re.compile(r"[A-Z0-9]{10}")
+BUNDLE_ID = re.compile(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+UDID = re.compile(r"[0-9A-F]{8}-[0-9A-F]{16}|[0-9A-F]{40}", re.I)
+
+
+# Build a temporary iOS app so Xcode can select or create a matching profile.
+PROJECT = """// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 56;
+    objects = {
+        PROJECT = {
+            isa = PBXProject;
+            buildConfigurationList = PROJECT_CONFIGS;
+            compatibilityVersion = "Xcode 14.0";
+            mainGroup = ROOT;
+            targets = (APP,);
+        };
+        ROOT = { isa = PBXGroup; children = (SOURCE, PRODUCT,); sourceTree = "<group>"; };
+        SOURCE = { isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = main.c; sourceTree = "<group>"; };
+        PRODUCT = { isa = PBXFileReference; explicitFileType = wrapper.application; path = Profile.app; sourceTree = BUILT_PRODUCTS_DIR; };
+        APP = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = APP_CONFIGS;
+            buildPhases = (SOURCES,);
+            name = Profile;
+            productName = Profile;
+            productReference = PRODUCT;
+            productType = "com.apple.product-type.application";
+        };
+        SOURCES = { isa = PBXSourcesBuildPhase; files = (FILE,); };
+        FILE = { isa = PBXBuildFile; fileRef = SOURCE; };
+        PROJECT_CONFIGS = { isa = XCConfigurationList; buildConfigurations = (PROJECT_DEBUG,); defaultConfigurationName = Debug; };
+        APP_CONFIGS = { isa = XCConfigurationList; buildConfigurations = (APP_DEBUG,); defaultConfigurationName = Debug; };
+        PROJECT_DEBUG = {
+            isa = XCBuildConfiguration;
+            name = Debug;
+            buildSettings = {
+                ALWAYS_SEARCH_USER_PATHS = NO;
+                SDKROOT = iphoneos;
+                IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+            };
+        };
+        APP_DEBUG = {
+            isa = XCBuildConfiguration;
+            name = Debug;
+            buildSettings = {
+                PRODUCT_NAME = Profile;
+                GENERATE_INFOPLIST_FILE = YES;
+                CODE_SIGN_STYLE = Automatic;
+            };
+        };
+    };
+    rootObject = PROJECT;
+}
+"""
+
+
+def development_teams():
+    # A certificate name may end in a personal ID. Match the fingerprint and read the team from the OU.
+    identities = subprocess.check_output(
+        ["security", "find-identity", "-v", "-p", "codesigning"], text=True
+    )
+    fingerprints = {s.upper() for s in re.findall(r'([0-9a-fA-F]{40})\s+"Apple Development:', identities)}
+    if not fingerprints:
+        return {}
+    certs = subprocess.check_output(
+        ["security", "find-certificate", "-a", "-c", "Apple Development:", "-p"]
+    )
+    teams = {}
+    for pem in re.findall(b"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", certs, re.S):
+        subject = subprocess.check_output(
+            ["/usr/bin/openssl", "x509", "-noout", "-subject", "-nameopt",
+             "sep_multiline,utf8", "-sha1", "-fingerprint"], input=pem + b"\n"
+        ).decode()
+        fields = dict(line.strip().split("=", 1) for line in subject.splitlines() if "=" in line)
+        fingerprint = fields.get("SHA1 Fingerprint", "").replace(":", "").upper()
+        if fingerprint in fingerprints and "OU" in fields:
+            teams[fields["OU"]] = fields.get("O", "")
+    return teams
+
+
+def read_profile(path):
+    return plistlib.loads(subprocess.check_output(
+        ["security", "cms", "-D", "-i", str(path)], stderr=subprocess.PIPE
+    ))
+
+
+def profile_bundle_id(profile):
+    # Older accounts may have an App ID prefix that differs from the Team ID.
+    app_id = profile.get("Entitlements", {}).get("application-identifier", "")
+    return app_id.partition(".")[2]
+
+
+def local_bundle_ids(team):
+    library = Path.home() / "Library"
+    directories = [
+        library / "Developer/Xcode/UserData/Provisioning Profiles",
+        library / "MobileDevice/Provisioning Profiles",
+    ]
+    ids = set()
+    for directory in directories:
+        for path in directory.glob("*.mobileprovision"):
+            try:
+                profile = read_profile(path)
+            except (subprocess.CalledProcessError, plistlib.InvalidFileException):
+                continue
+            if team not in profile.get("TeamIdentifier", []) or "iOS" not in profile.get("Platform", []):
+                continue
+            # Expired profiles still provide reusable IDs. Wildcards are not concrete bundle IDs.
+            bundle_id = profile_bundle_id(profile)
+            if BUNDLE_ID.fullmatch(bundle_id):
+                ids.add(bundle_id)
+    return sorted(ids)
+
+
+def select_id(options, label, pattern, hint):
+    numbers = {}
+    for index, (value, name) in enumerate(options.items(), 1):
+        numbers[str(index)] = value
+        print(f"  {index}. {value}  {name}".rstrip(), file=sys.stderr)
+    prompt = "Choose a number or enter a" if numbers else "Enter a"
+    while True:
+        print(f"{prompt} {label} ({hint}) > ", end="", file=sys.stderr, flush=True)
+        line = sys.stdin.readline()
+        if not line:
+            raise ValueError(f"Missing {label}. Specify it on the command line.")
+        choice = line.strip()
+        if choice in numbers:
+            return numbers[choice]
+        if choice in options or (pattern and pattern.fullmatch(choice)):
+            return choice
+        print("Invalid input. Please try again.", file=sys.stderr)
+
+
+def choose_team():
+    teams = development_teams()
+    if len(teams) == 1:
+        return next(iter(teams))
+    if teams:
+        print("Available development teams", file=sys.stderr)
+    else:
+        print("No development signing identities found in the keychain. Check that you're signed in to Xcode.", file=sys.stderr)
+    return select_id(teams, "Team ID", TEAM_ID, "10 uppercase letters or digits")
+
+
+def choose_bundle_id(team):
+    ids = local_bundle_ids(team)
+    if ids:
+        print(f"Bundle IDs from local iOS profiles for team {team}", file=sys.stderr)
+    else:
+        print(f"No local bundle IDs found for team {team}.", file=sys.stderr)
+    return select_id(dict.fromkeys(ids, ""), "Bundle ID", BUNDLE_ID, "e.g. com.example.myapp")
+
+
+def connected_devices(ios_deploy):
+    result = subprocess.run(
+        [ios_deploy, "--detect", "--json", "--timeout", "3"], capture_output=True, text=True
+    )
+    # ios-deploy may exit with code 253 and no output when no devices are present.
+    if result.returncode and (result.returncode != 253 or result.stdout.strip() or result.stderr.strip()):
+        raise ValueError(f"ios-deploy failed to detect devices (exit code {result.returncode}). "
+                         f"{result.stderr.strip() or result.stdout.strip()}")
+
+    # --json emits consecutive JSON objects. A device may appear over both USB and Wi-Fi.
+    connections = {}
+    decoder = json.JSONDecoder()
+    stream = result.stdout.strip()
+    while stream:
+        event, end = decoder.raw_decode(stream)
+        stream = stream[end:].lstrip()
+        device = event.get("Device") or {}
+        udid = device.get("DeviceIdentifier", "")
+        if not UDID.fullmatch(udid):
+            continue
+        interface = event.get("Interface", "")
+        if event.get("Event") == "DeviceDisconnected":
+            connections.get(udid.lower(), {}).pop(interface, None)
+        elif event.get("Event") == "DeviceDetected":
+            if device.get("DeviceClass") not in (None, "iPhone", "iPad", "iPod"):
+                continue
+            connections.setdefault(udid.lower(), {})[interface] = device
+
+    devices = {}
+    for interfaces in connections.values():
+        if not interfaces:
+            continue
+        device = interfaces.get("USB") or next(iter(interfaces.values()))
+        name = device.get("DeviceName") or device.get("ProductType") or "iOS device"
+        version = device.get("ProductVersion", "")
+        devices[device["DeviceIdentifier"]] = "  ".join(filter(None, [name, version, *interfaces]))
+    return devices
+
+
+def choose_device(ios_deploy):
+    devices = connected_devices(ios_deploy)
+    if not devices:
+        raise ValueError("No iOS devices detected. Connect and unlock your device, then trust this computer.")
+    if len(devices) == 1:
+        udid, name = next(iter(devices.items()))
+        print(f"Automatically selected {name} ({udid}).", file=sys.stderr)
+        return udid
+    print("Connected iOS devices", file=sys.stderr)
+    return select_id(devices, "device UDID", None, "listed devices only")
+
+
+def includes_device(profile, device):
+    return any(d.lower() == device.lower() for d in profile.get("ProvisionedDevices", []))
+
+
+def build_profile(root, bundle_id, team, device, offline):
+    project = root / "Profile.xcodeproj"
+    project.mkdir(parents=True)
+    (project / "project.pbxproj").write_text(PROJECT)
+    (root / "main.c").write_text("int main(void) { return 0; }\n")
+    command = ["xcodebuild", "-quiet", "-project", str(project), "-configuration", "Debug"]
+    if device:
+        command += [
+            "-scheme", "Profile", "-destination", f"platform=iOS,id={device}",
+            "-derivedDataPath", str(root / "DerivedData"),
+        ]
+    else:
+        command += ["-target", "Profile", "-sdk", "iphoneos"]
+    if not offline:
+        command.append("-allowProvisioningUpdates")
+        if device:
+            command.append("-allowProvisioningDeviceRegistration")
+    command += [
+        f"DEVELOPMENT_TEAM={team}", f"PRODUCT_BUNDLE_IDENTIFIER={bundle_id}",
+        f"CONFIGURATION_BUILD_DIR={root}/out", "build",
+    ]
+    subprocess.run(command, cwd=root, stdout=sys.stderr, check=True)
+
+    embedded = root / "out/Profile.app/embedded.mobileprovision"
+    if not embedded.is_file():
+        raise ValueError("The build is missing embedded.mobileprovision. Check Xcode's device signing settings.")
+    profile = read_profile(embedded)
+    entitlements = profile["Entitlements"]
+    if team not in profile["TeamIdentifier"] or profile_bundle_id(profile) != bundle_id:
+        raise ValueError(f"Profile '{profile['Name']}' does not match the requested team or bundle ID.")
+    if not entitlements.get("get-task-allow") or "iOS" not in profile["Platform"]:
+        raise ValueError("Xcode did not generate an iOS development provisioning profile.")
+    expires = profile["ExpirationDate"]
+    if expires.tzinfo is None:
+        # By default, plistlib returns UTC timestamps without timezone information.
+        expires = expires.replace(tzinfo=timezone.utc)
+    if expires <= datetime.now(timezone.utc):
+        raise ValueError("The provisioning profile has expired.")
+    if device and not includes_device(profile, device):
+        raise ValueError("The provisioning profile does not include the selected device.")
+    return embedded, profile
+
+
+def unpack_ipa(ipa, folder):
+    with zipfile.ZipFile(ipa) as archive:
+        for entry in archive.infolist():
+            path = Path(entry.filename)
+            if path.is_absolute() or ".." in path.parts or stat.S_ISLNK(entry.external_attr >> 16):
+                raise ValueError(f"The IPA contains an unsafe path or symbolic link ({path}).")
+            if entry.flag_bits & 1:
+                raise ValueError("Encrypted IPA archives are not supported.")
+    subprocess.run(["ditto", "-x", "-k", "--norsrc", ipa.absolute(), folder], check=True)
+    apps = list((folder / "Payload").glob("*.app"))
+    if len(apps) != 1 or not apps[0].is_dir():
+        raise ValueError("The IPA's Payload directory must contain exactly one .app bundle.")
+    return apps[0]
+
+
+def bundle_info(bundle):
+    info = plistlib.loads((bundle / "Info.plist").read_bytes())
+    name = info.get("CFBundleExecutable")
+    if not isinstance(name, str) or Path(name).name != name or not (bundle / name).is_file():
+        raise ValueError(f"{bundle.name} has a missing or invalid CFBundleExecutable.")
+    binary = bundle / name
+    binary.chmod(0o755)
+    return info, binary
+
+
+def ipa_targets(app, new_id):
+    targets = {}
+    for bundle in [app, *sorted(app.rglob("*.appex"))]:
+        info, binary = bundle_info(bundle)
+        original = info.get("CFBundleIdentifier", "")
+        if not isinstance(original, str) or not BUNDLE_ID.fullmatch(original):
+            raise ValueError(f"{bundle.name} has an invalid original bundle ID.")
+        if bundle == app:
+            old_id = original
+        elif not original.startswith(old_id + "."):
+            raise ValueError(f"Extension ID '{original}' must start with the main app ID '{old_id}'.")
+        headers = subprocess.check_output(["xcrun", "otool", "-arch", "all", "-l", binary])
+        if re.search(rb"\bcryptid\s+[1-9]", headers):
+            raise ValueError(f"{bundle.name} is encrypted. Use an unencrypted development build.")
+        target_id = new_id + original[len(old_id):]
+        if target_id in targets.values():
+            raise ValueError(f"Duplicate bundle ID '{original}' in the IPA.")
+        targets[bundle] = target_id
+    if any(app.rglob("*.app")):
+        raise ValueError("Nested .app bundles, including Watch apps and App Clips, are not supported.")
+    return targets
+
+
+def signing_material(bundle, profile):
+    # Reuse Xcode's signing certificate and entitlements without exporting the private key.
+    with tempfile.TemporaryDirectory() as work:
+        xml = subprocess.check_output([
+            "codesign", "-d", f"--extract-certificates={work}/cert", "--entitlements", "-",
+            "--xml", bundle,
+        ], stderr=subprocess.PIPE)
+        certificate = (Path(work) / "cert0").read_bytes()
+    if certificate not in profile["DeveloperCertificates"]:
+        raise ValueError(f"The provisioning profile does not include the signing certificate for {bundle.name}.")
+    return hashlib.sha1(certificate).hexdigest(), plistlib.loads(xml)
+
+
+def allowed(value, rule):
+    if isinstance(value, list):
+        return all(allowed(item, rule) for item in value)
+    if isinstance(rule, list):
+        return any(allowed(value, item) for item in rule)
+    if isinstance(value, str) and isinstance(rule, str) and rule.endswith("*"):
+        return value.startswith(rule[:-1])
+    return value == rule
+
+
+def prepare_bundle(bundle, new_id, embedded, profile, entitlements):
+    # Wildcards describe allowed values. Keep Xcode's entitlements and any permitted original ones.
+    original = subprocess.run(
+        ["codesign", "-d", "--entitlements", "-", "--xml", bundle], capture_output=True
+    )
+    old = plistlib.loads(original.stdout) if original.stdout else {}
+    rules = profile["Entitlements"]
+    for key, value in old.items():
+        if key in entitlements:
+            continue
+        if key == "keychain-access-groups":
+            value = [entitlements["application-identifier"] if group == old.get("application-identifier")
+                     else group for group in value]
+        if key == "aps-environment" and rules.get(key) == "development":
+            value = "development"
+        if key in rules and allowed(value, rules[key]):
+            entitlements[key] = value
+        else:
+            print(f"Warning: The new profile for {bundle.name} does not allow '{key}'. "
+                  "Skipping this entitlement.", file=sys.stderr)
+    subprocess.run(["plutil", "-replace", "CFBundleIdentifier", "-string", new_id,
+                    bundle / "Info.plist"], check=True)
+    shutil.copyfile(embedded, bundle / "embedded.mobileprovision")
+    path = embedded.parent.parent / "signing.plist"
+    path.write_bytes(plistlib.dumps(entitlements))
+    return path
+
+
+def sign_with_zsign(args, app, embedded, claims):
+    command = [args.zsign, "-f", "-k", args.pkey.absolute(), "-m", embedded, "-e", claims]
+    if args.key_password:
+        command += ["-p", args.key_password]
+    # Keep zsign's cache in the temporary project directory so it gets cleaned up.
+    subprocess.run(command + [app], cwd=embedded.parent.parent, stdout=sys.stderr, check=True)
+
+
+def resign_ipa(app, targets, profiles, args):
+    entitlements = {}
+    identity = None
+    for bundle, new_id in targets.items():
+        embedded, profile = profiles[bundle]
+        fingerprint, claims = signing_material(embedded.parent, profile)
+        if identity and fingerprint != identity:
+            raise ValueError("The main app and its extensions use different signing certificates.")
+        identity = fingerprint
+        entitlements[bundle] = prepare_bundle(bundle, new_id, embedded, profile, claims)
+
+    # Sign inside out. Libraries and frameworks must not inherit the main app's entitlements.
+    code = list(targets)
+    for path in app.rglob("*"):
+        if path.suffix == ".framework" and path.is_dir():
+            bundle_info(path)
+            code.append(path)
+        elif path.suffix == ".dylib" and path.is_file():
+            path.chmod(0o755)
+            code.append(path)
+    code.sort(key=lambda p: len(p.parts), reverse=True)
+    if args.pkey:
+        print(f"Signing with {args.zsign}", file=sys.stderr)
+        sign_with_zsign(args, app, profiles[app][0], entitlements[app])
+    else:
+        print("Signing with codesign using the macOS keychain", file=sys.stderr)
+        for path in code:
+            command = ["codesign", "--force", "--sign", identity, "--timestamp=none"]
+            if path in targets:
+                command += ["--identifier", targets[path], "--entitlements", entitlements[path],
+                            "--generate-entitlement-der"]
+            subprocess.run(command + [path], check=True)
+    for path in code:
+        subprocess.run(["codesign", "--verify", "--strict", path], check=True)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
+    for bundle, (embedded, profile) in profiles.items():
+        if (bundle / "embedded.mobileprovision").read_bytes() != embedded.read_bytes():
+            raise ValueError(f"The profile embedded in {bundle.name} differs from the one Xcode generated.")
+        _, actual = signing_material(bundle, profile)
+        if actual != plistlib.loads(entitlements[bundle].read_bytes()):
+            raise ValueError(f"The signed entitlements for {bundle.name} do not match the expected values.")
+
+
+def write_profile(embedded, output):
+    with tempfile.TemporaryDirectory(dir=output.parent) as staging:
+        path = Path(staging) / "profile"
+        path.touch(mode=0o600)
+        shutil.copyfile(embedded, path)
+        path.replace(output)
+
+
+def export_ipa(root, args, team, bundle_id, output, signed):
+    folder = root / "unpacked"
+    app = unpack_ipa(args.ipa, folder)
+    targets = ipa_targets(app, bundle_id)
+    if args.pkey and len(targets) > 1:
+        raise ValueError("App extensions require separate entitlements. Omit --pkey to use codesign.")
+    profiles = {}
+    for i, (bundle, target_id) in enumerate(targets.items()):
+        print(f"{bundle.name} -> {target_id}", file=sys.stderr)
+        profiles[bundle] = build_profile(root / f"target-{i}", target_id, team,
+                                        args.device, args.offline)
+    resign_ipa(app, targets, profiles, args)
+    # Preserve files outside Payload. Replace outputs only after verification and packaging succeed.
+    with tempfile.TemporaryDirectory(dir=signed.parent) as staging:
+        archive = shutil.make_archive(str(Path(staging) / "signed"), "zip", folder)
+        Path(archive).chmod(0o600)
+        write_profile(profiles[app][0], output)
+        Path(archive).replace(signed)
+    return app
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="By default, Xcode can create or update App IDs, certificates, and provisioning "
+               "profiles for the app and its extensions.",
+    )
+    parser.add_argument("--id", dest="bundle_id", metavar="BUNDLE_ID",
+                        help="Bundle ID. If omitted, choose a local ID or enter a new one.")
+    parser.add_argument("-t", "--team", default=os.getenv("DEVELOPMENT_TEAM"),
+                        help="Team ID. Defaults to DEVELOPMENT_TEAM or a selection from the keychain.")
+    parser.add_argument("-o", "--provision-output", type=Path, metavar="PATH",
+                        help="Save a copy of the provisioning profile. By default, the temporary "
+                             "profile is deleted when the script exits.")
+    parser.add_argument("--ipa", type=Path, metavar="PATH",
+                        help="Change the bundle ID and re-sign an unencrypted IPA. The original file is preserved.")
+    parser.add_argument("--ipa-output", type=Path, metavar="PATH",
+                        help="Signed IPA output path. Defaults to <name>-signed.ipa next to the original IPA.")
+    parser.add_argument("--pkey", type=Path, metavar="FILE",
+                        help="Sign with zsign from PATH using a P12 or private key file (apps without extensions only). "
+                             "Omit to use codesign and the keychain.")
+    parser.add_argument("--device", metavar="UDID",
+                        help="UDID of a connected iOS device. Xcode may register it if needed.")
+    parser.add_argument("--install", action="store_true",
+                        help="Install with ios-deploy after signing. Without --device, select a device before signing. "
+                             "A single connected device is selected automatically.")
+    parser.add_argument("--offline", action="store_true",
+                        help="Use local signing assets only. Skip developer account updates and device registration.")
+    args = parser.parse_args()
+    if args.install and not args.ipa:
+        parser.error("--install requires --ipa")
+    if args.ipa_output and not args.ipa:
+        parser.error("--ipa-output requires --ipa")
+    if args.ipa and not args.ipa.is_file():
+        parser.error(f"IPA file not found: {args.ipa}")
+    if args.pkey and (not args.ipa or not args.pkey.is_file()):
+        parser.error("--pkey requires --ipa and an existing private key file")
+    if args.ipa:
+        zsign = shutil.which("zsign")
+        # Resolve relative PATH entries before the signing process changes directories.
+        args.zsign = Path(zsign).absolute() if zsign else None
+        if not args.zsign:
+            message = "zsign was not found in PATH. Install it and add it to PATH (e.g. brew install zsign)."
+            if args.pkey:
+                parser.error(message)
+            print(f"{message} Using codesign and the keychain instead.", file=sys.stderr)
+    if args.provision_output and args.provision_output.suffix.lower() == ".ipa":
+        parser.error("Use --ipa-output for the IPA and --provision-output for the provisioning profile.")
+    if args.bundle_id is not None and not BUNDLE_ID.fullmatch(args.bundle_id):
+        parser.error("Invalid bundle ID. Use a value such as com.example.myapp.")
+    if args.device and not UDID.fullmatch(args.device):
+        parser.error("Invalid device UDID.")
+    if args.install:
+        ios_deploy = shutil.which("ios-deploy")
+        if not ios_deploy:
+            parser.error("ios-deploy was not found in PATH. Install it and add it to PATH (e.g. brew install ios-deploy).")
+    team = args.team or choose_team()
+    if not TEAM_ID.fullmatch(team):
+        parser.error("Team ID must contain exactly 10 uppercase letters or digits.")
+    bundle_id = args.bundle_id or choose_bundle_id(team)
+    if args.pkey:
+        args.key_password = os.environ.get("ZSIGN_PASSWORD")
+        if args.key_password is None and sys.stdin.isatty():
+            args.key_password = getpass.getpass(
+                "zsign -p may expose the password in the process list.\n"
+                "Private key password (press Enter for none) > "
+            )
+    if args.install and not args.device:
+        args.device = choose_device(ios_deploy)
+
+    with tempfile.TemporaryDirectory(prefix="provision-") as tmp:
+        root = Path(tmp)
+        output = args.provision_output or root / f"{bundle_id}.mobileprovision"
+        if output.is_dir():
+            parser.error("--provision-output must specify a file name.")
+        if args.ipa:
+            signed = args.ipa_output or args.ipa.with_name(args.ipa.stem + "-signed.ipa")
+            if signed.is_dir():
+                parser.error("--ipa-output must specify a file name.")
+            if len({p.resolve() for p in (args.ipa, signed, output)}) != 3:
+                parser.error("The input IPA, signed IPA, and provisioning profile must have distinct paths.")
+            for path in (signed, output):
+                if path.exists() and any(path.samefile(src) for src in (args.ipa, args.pkey) if src):
+                    parser.error("Output paths must not point to the input IPA or the private key.")
+            signed.parent.mkdir(parents=True, exist_ok=True)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        print(f"Bundle ID: {bundle_id}   Team: {team}", file=sys.stderr)
+        if args.ipa:
+            app = export_ipa(root, args, team, bundle_id, output, signed)
+        else:
+            embedded, _ = build_profile(root, bundle_id, team, args.device, args.offline)
+            write_profile(embedded, output)
+        if args.provision_output:
+            print(output.absolute())
+        elif not args.ipa:
+            print("Generated a temporary profile. Use --provision-output PATH to keep it.", file=sys.stderr)
+        if args.ipa:
+            print(signed.absolute(), flush=True)
+        if args.install:
+            print(f"Installing {bundle_id} on {args.device}...", file=sys.stderr)
+            subprocess.run([ios_deploy, "--id", args.device, "--bundle", app],
+                           stdout=sys.stderr, check=True)
+            print("Installation successful.", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nCanceled.", file=sys.stderr)
+        sys.exit(130)
+    except subprocess.CalledProcessError as error:
+        if error.stderr:
+            print(error.stderr.decode(errors="replace").strip(), file=sys.stderr)
+        sys.exit(f"{error.cmd[0]} failed with exit code {error.returncode}. See the error details above.")
+    except (OSError, ValueError, zipfile.BadZipFile, plistlib.InvalidFileException) as error:
+        sys.exit(f"Error: {error}")

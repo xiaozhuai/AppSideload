@@ -16,18 +16,17 @@ brew install xiaozhuai/tap/appsideload
 
 If Homebrew asks for trust, review the [formula](https://github.com/xiaozhuai/homebrew-tap/blob/master/Formula/appsideload.rb) and approve it. For non-interactive installs, run `brew trust --formula xiaozhuai/tap/appsideload` first.
 
-Homebrew installs `zsign` and `ios-deploy` as dependencies. Run `AppSideload --help` to check the installation.
+Homebrew installs `ios-deploy` for the `--install` option. Run `AppSideload --help` to check the installation.
 
 ### From source
 
-Clone this repository, install the tools, and run the script from the project directory.
+Clone this repository and run the script from the project directory.
 
 ```sh
-brew install zsign ios-deploy
 ./AppSideload --help
 ```
 
-When running from source, use `./AppSideload` in the examples below.
+To use `--install`, run `brew install ios-deploy` first. When running from source, use `./AppSideload` in the examples below.
 
 ## Usage
 
@@ -49,7 +48,7 @@ The original IPA stays intact. The signed copy is saved as `MyApp-signed.ipa` be
 AppSideload --ipa MyApp.ipa --id com.example.myapp --ipa-output signed.ipa
 ```
 
-Use `--team TEAM_ID` and `--device UDID` to skip the corresponding prompts. AppSideload uses `codesign` and your macOS keychain by default. To sign with `zsign`, add `--pkey developer.p12`. For apps with extensions, use the default keychain signing method.
+Use `--team TEAM_ID` and `--device UDID` to skip the corresponding prompts. AppSideload signs the app and its extensions with `codesign` using the development identity Xcode selects from your macOS keychain.
 
 ### Save a provisioning profile
 

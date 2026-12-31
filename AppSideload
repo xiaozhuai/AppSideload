@@ -2,7 +2,6 @@
 
 import argparse
 from datetime import datetime, timezone
-import getpass
 import hashlib
 import json
 import os
@@ -370,15 +369,7 @@ def prepare_bundle(bundle, new_id, embedded, profile, entitlements):
     return path
 
 
-def sign_with_zsign(args, app, embedded, claims):
-    command = [args.zsign, "-f", "-k", args.pkey.absolute(), "-m", embedded, "-e", claims]
-    if args.key_password:
-        command += ["-p", args.key_password]
-    # Keep zsign's cache in the temporary project directory so it gets cleaned up.
-    subprocess.run(command + [app], cwd=embedded.parent.parent, stdout=sys.stderr, check=True)
-
-
-def resign_ipa(app, targets, profiles, args):
+def resign_ipa(app, targets, profiles):
     entitlements = {}
     identity = None
     for bundle, new_id in targets.items():
@@ -399,17 +390,13 @@ def resign_ipa(app, targets, profiles, args):
             path.chmod(0o755)
             code.append(path)
     code.sort(key=lambda p: len(p.parts), reverse=True)
-    if args.pkey:
-        print(f"Signing with {args.zsign}", file=sys.stderr)
-        sign_with_zsign(args, app, profiles[app][0], entitlements[app])
-    else:
-        print("Signing with codesign using the macOS keychain", file=sys.stderr)
-        for path in code:
-            command = ["codesign", "--force", "--sign", identity, "--timestamp=none"]
-            if path in targets:
-                command += ["--identifier", targets[path], "--entitlements", entitlements[path],
-                            "--generate-entitlement-der"]
-            subprocess.run(command + [path], check=True)
+    print("Signing with codesign using the macOS keychain", file=sys.stderr)
+    for path in code:
+        command = ["codesign", "--force", "--sign", identity, "--timestamp=none"]
+        if path in targets:
+            command += ["--identifier", targets[path], "--entitlements", entitlements[path],
+                        "--generate-entitlement-der"]
+        subprocess.run(command + [path], check=True)
     for path in code:
         subprocess.run(["codesign", "--verify", "--strict", path], check=True)
     subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
@@ -433,14 +420,12 @@ def export_ipa(root, args, team, bundle_id, output, signed):
     folder = root / "unpacked"
     app = unpack_ipa(args.ipa, folder)
     targets = ipa_targets(app, bundle_id)
-    if args.pkey and len(targets) > 1:
-        raise ValueError("App extensions require separate entitlements. Omit --pkey to use codesign.")
     profiles = {}
     for i, (bundle, target_id) in enumerate(targets.items()):
         print(f"{bundle.name} -> {target_id}", file=sys.stderr)
         profiles[bundle] = build_profile(root / f"target-{i}", target_id, team,
                                         args.device, args.offline)
-    resign_ipa(app, targets, profiles, args)
+    resign_ipa(app, targets, profiles)
     # Preserve files outside Payload. Replace outputs only after verification and packaging succeed.
     with tempfile.TemporaryDirectory(dir=signed.parent) as staging:
         archive = shutil.make_archive(str(Path(staging) / "signed"), "zip", folder)
@@ -464,12 +449,10 @@ def main():
                         help="Save a copy of the provisioning profile. By default, the temporary "
                              "profile is deleted when the script exits.")
     parser.add_argument("--ipa", type=Path, metavar="PATH",
-                        help="Change the bundle ID and re-sign an unencrypted IPA. The original file is preserved.")
+                        help="Change the bundle ID and re-sign an unencrypted IPA using codesign and the macOS "
+                             "keychain. The original file is preserved.")
     parser.add_argument("--ipa-output", type=Path, metavar="PATH",
                         help="Signed IPA output path. Defaults to <name>-signed.ipa next to the original IPA.")
-    parser.add_argument("--pkey", type=Path, metavar="FILE",
-                        help="Sign with zsign from PATH using a P12 or private key file (apps without extensions only). "
-                             "Omit to use codesign and the keychain.")
     parser.add_argument("--device", metavar="UDID",
                         help="UDID of a connected iOS device. Xcode may register it if needed.")
     parser.add_argument("--install", action="store_true",
@@ -484,17 +467,6 @@ def main():
         parser.error("--ipa-output requires --ipa")
     if args.ipa and not args.ipa.is_file():
         parser.error(f"IPA file not found: {args.ipa}")
-    if args.pkey and (not args.ipa or not args.pkey.is_file()):
-        parser.error("--pkey requires --ipa and an existing private key file")
-    if args.ipa:
-        zsign = shutil.which("zsign")
-        # Resolve relative PATH entries before the signing process changes directories.
-        args.zsign = Path(zsign).absolute() if zsign else None
-        if not args.zsign:
-            message = "zsign was not found in PATH. Install it and add it to PATH (e.g. brew install zsign)."
-            if args.pkey:
-                parser.error(message)
-            print(f"{message} Using codesign and the keychain instead.", file=sys.stderr)
     if args.provision_output and args.provision_output.suffix.lower() == ".ipa":
         parser.error("Use --ipa-output for the IPA and --provision-output for the provisioning profile.")
     if args.bundle_id is not None and not BUNDLE_ID.fullmatch(args.bundle_id):
@@ -509,13 +481,6 @@ def main():
     if not TEAM_ID.fullmatch(team):
         parser.error("Team ID must contain exactly 10 uppercase letters or digits.")
     bundle_id = args.bundle_id or choose_bundle_id(team)
-    if args.pkey:
-        args.key_password = os.environ.get("ZSIGN_PASSWORD")
-        if args.key_password is None and sys.stdin.isatty():
-            args.key_password = getpass.getpass(
-                "zsign -p may expose the password in the process list.\n"
-                "Private key password (press Enter for none) > "
-            )
     if args.install and not args.device:
         args.device = choose_device(ios_deploy)
 
@@ -531,8 +496,8 @@ def main():
             if len({p.resolve() for p in (args.ipa, signed, output)}) != 3:
                 parser.error("The input IPA, signed IPA, and provisioning profile must have distinct paths.")
             for path in (signed, output):
-                if path.exists() and any(path.samefile(src) for src in (args.ipa, args.pkey) if src):
-                    parser.error("Output paths must not point to the input IPA or the private key.")
+                if path.exists() and path.samefile(args.ipa):
+                    parser.error("Output paths must not point to the input IPA.")
             signed.parent.mkdir(parents=True, exist_ok=True)
         output.parent.mkdir(parents=True, exist_ok=True)
         print(f"Bundle ID: {bundle_id}   Team: {team}", file=sys.stderr)

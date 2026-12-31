@@ -16,18 +16,17 @@ brew install xiaozhuai/tap/appsideload
 
 如果 Homebrew 提示需要信任，请先查看[配方](https://github.com/xiaozhuai/homebrew-tap/blob/master/Formula/appsideload.rb)，再确认信任。非交互安装时，可先运行 `brew trust --formula xiaozhuai/tap/appsideload`。
 
-Homebrew 会自动安装依赖工具 `zsign` 和 `ios-deploy`。运行 `AppSideload --help` 检查安装结果。
+Homebrew 会自动安装 `--install` 所需的 `ios-deploy`。运行 `AppSideload --help` 检查安装结果。
 
 ### 从源码运行
 
-克隆本仓库后，在项目目录中安装依赖并运行脚本。
+克隆本仓库后，在项目目录中运行脚本。
 
 ```sh
-brew install zsign ios-deploy
 ./AppSideload --help
 ```
 
-从源码运行时，请将下方示例中的 `AppSideload` 替换为 `./AppSideload`。
+如果需要使用 `--install`，请先运行 `brew install ios-deploy`。从源码运行时，请将下方示例中的 `AppSideload` 替换为 `./AppSideload`。
 
 ## 使用方法
 
@@ -49,7 +48,7 @@ AppSideload --ipa MyApp.ipa --install
 AppSideload --ipa MyApp.ipa --id com.example.myapp --ipa-output signed.ipa
 ```
 
-使用 `--team TEAM_ID` 和 `--device UDID` 可以跳过对应的选择步骤。默认使用系统的 `codesign` 和 macOS 钥匙串签名。要使用 `zsign` 签名，请添加 `--pkey developer.p12`。如果应用包含扩展，请使用默认的钥匙串签名方式。
+使用 `--team TEAM_ID` 和 `--device UDID` 可以跳过对应的选择步骤。AppSideload 使用 `codesign` 为应用及其扩展签名，签名身份由 Xcode 从 macOS 钥匙串中选择。
 
 ### 保存描述文件
 
